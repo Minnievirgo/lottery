@@ -305,7 +305,9 @@ async function listDraws() {
   const out = [];
   for (const d of draws) {
     const totalRow = await get(`SELECT COUNT(*) c FROM participants WHERE draw_id=?`, [d.id]);
-    const items = await all(`SELECT id,name,limit_count,remaining,color FROM results WHERE draw_id=? ORDER BY sort_order`, [d.id]);
+    // 同时返回 limit 别名：后台编辑表单读 it.limit，若只回 limit_count 会显示空框，
+    // 保存时被当成 -1（无限名额），导致同一号码可被重复抽中。
+    const items = await all(`SELECT id,name,limit_count,limit_count AS "limit",remaining,color FROM results WHERE draw_id=? ORDER BY sort_order`, [d.id]);
     out.push({ ...d, participantCount: Number(totalRow.c), items });
   }
   return out;
@@ -313,6 +315,41 @@ async function listDraws() {
 
 async function participants(drawId) {
   return all(`SELECT id,name,result_name AS resultName,drawn_at AS drawnAt FROM participants WHERE draw_id=? ORDER BY drawn_at DESC`, [drawId]);
+}
+
+// ---- 后台：删除单条参与记录并归还名额 ----
+// 小明抽到 5 号，删掉这条后 5 号重新可抽：把对应结果项的 remaining +1（不限量项不动）。
+async function deleteParticipant(drawId, participantId) {
+  return withTransaction(async (tx) => {
+    const p = await get(`SELECT * FROM participants WHERE id=? AND draw_id=?`, [participantId, drawId], tx);
+    if (!p) return { notFound: true };
+    await run(`DELETE FROM participants WHERE id=? AND draw_id=?`, [participantId, drawId], tx);
+    // 归还名额：按实际剩余占用重算，避免多次删除后超过 limit_count
+    if (p.result_id != null) {
+      const it = await get(`SELECT * FROM results WHERE id=? AND draw_id=?`, [p.result_id, drawId], tx);
+      if (it && it.limit_count !== -1) {
+        const c = await get(`SELECT COUNT(*) c FROM participants WHERE draw_id=? AND result_id=?`, [drawId, p.result_id], tx);
+        const remaining = Math.max(0, it.limit_count - Number(c.c));
+        await run(`UPDATE results SET remaining=? WHERE id=?`, [remaining, it.id], tx);
+      }
+    }
+    return { ok: true, deleted: participantId };
+  });
+}
+
+// ---- 后台：清空名单并重开（重抽）----
+// 删除该抽签全部参与记录，并把每个结果项的 remaining 复位为 limit_count。
+// 同时把抽签状态改回 open，方便直接重抽。
+async function resetParticipants(drawId) {
+  return withTransaction(async (tx) => {
+    const d = await get(`SELECT * FROM draws WHERE id=?`, [drawId], tx);
+    if (!d) return { notFound: true };
+    const cnt = await get(`SELECT COUNT(*) c FROM participants WHERE draw_id=?`, [drawId], tx);
+    await run(`DELETE FROM participants WHERE draw_id=?`, [drawId], tx);
+    await run(`UPDATE results SET remaining = CASE WHEN limit_count = -1 THEN -1 ELSE limit_count END WHERE draw_id=?`, [drawId], tx);
+    await run(`UPDATE draws SET status='open' WHERE id=?`, [drawId], tx);
+    return { ok: true, deleted: Number(cnt.c) };
+  });
 }
 
 // ---- 核心：执行抽签（事务）----
@@ -435,6 +472,7 @@ module.exports = {
   ready, MODE,
   createDraw, getDrawRaw, getDrawPublic, updateDraw, deleteDraw,
   listDraws, participants, performDraw, stats, exportCSV,
+  deleteParticipant, resetParticipants,
   listCategories, createCategory, renameCategory, deleteCategory,
   exportAll, importAll
 };
