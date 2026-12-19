@@ -184,10 +184,22 @@ async function handle(req, res) {
         await db.deleteDraw(m[1]);
         return send(res, 200, { ok: true });
       }
-      // 参与名单
+      // 参与名单 / 清空名单（重抽）
       m = pathname.match(/^\/api\/admin\/draws\/([^/]+)\/participants$/);
       if (m && method === 'GET') {
         return send(res, 200, { participants: await db.participants(m[1]) });
+      }
+      if (m && method === 'DELETE') {
+        const r = await db.resetParticipants(m[1]);
+        if (r.notFound) return send(res, 404, { error: 'not_found' });
+        return send(res, 200, r);
+      }
+      // 删除单条参与记录并归还名额（释放号码）
+      m = pathname.match(/^\/api\/admin\/draws\/([^/]+)\/participants\/([^/]+)$/);
+      if (m && method === 'DELETE') {
+        const r = await db.deleteParticipant(m[1], m[2]);
+        if (r.notFound) return send(res, 404, { error: 'not_found' });
+        return send(res, 200, r);
       }
       // 统计（只读）：2026-11-10 起后台 UI 已按主理人要求移除「统计」模块，
       // 此接口与 db.stats 仅作为自动化回归的数据校验入口保留，界面无任何入口。
